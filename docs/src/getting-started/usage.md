@@ -318,7 +318,7 @@ midenup self uninstall
 This removes the `midenup` executable you ran, the `miden` link that points to it, and the whole
 `MIDENUP_HOME`: every installed toolchain, its configuration, caches and data, such as the client's
 database. It lists what it will remove and asks once for confirmation; pass `--force` to skip the
-question. Cargo, its other binaries, and your shell profile are not touched.
+question. Any answer other than `y` or `yes` cancels and exits with an error. Cargo, its other binaries, and your shell profile are not touched.
 
 Uninstall refuses while another `midenup` or `miden` process is using the home. Even with
 `--force`, it refuses a `MIDENUP_HOME` that is or contains your home directory or `CARGO_HOME`, and

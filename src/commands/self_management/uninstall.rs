@@ -36,9 +36,10 @@ pub fn uninstall(config: &config::Config, force: bool) -> anyhow::Result<()> {
     let executable = super::running_executable()?;
     let removal = resolve(config, &executable)?;
 
+    // A cancel fails, so a script that left out `--force` and gave no answer does not read it as
+    // an uninstall.
     if !force && !confirm(&removal)? {
-        crate::info!("uninstall cancelled; nothing was removed");
-        return Ok(());
+        bail!("uninstall cancelled; nothing was removed");
     }
 
     // Reserved before anything is taken or removed: if the home cannot be moved aside, nothing else

@@ -117,7 +117,7 @@ fn integration_self_uninstall_asks_once_and_only_yes_confirms() {
         let installed = install(&env);
         let before = snapshot_tree(env.tmp_dir.path());
         let output = uninstall(&env, &installed.executable, &[], answer);
-        assert!(output.status.success(), "{answer:?}: {}", stderr(&output));
+        assert!(!output.status.success(), "{answer:?}: a cancel must fail");
         assert!(stderr(&output).contains("cancelled"), "{answer:?}: {}", stderr(&output));
         // Not even the format lease may be created.
         assert!(snapshot_tree(env.tmp_dir.path()) == before, "{answer:?} must change nothing");
