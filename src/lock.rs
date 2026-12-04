@@ -11,7 +11,9 @@
 //!
 //! A second lock file, the format lease, guards the home format ([`crate::home_format`]). Every
 //! command holds it shared until it finishes; a home conversion holds it exclusively. The order is
-//! always format lease, then `HomeLock`, and a shared lease is never upgraded in place.
+//! always format lease, then `HomeLock`, and a shared lease is never upgraded in place. A shared
+//! lease opens an existing lease file read-only, so commands that only read work in a home they
+//! cannot write to.
 
 use std::{
     io::{Read, Write},
@@ -55,6 +57,19 @@ pub enum LockError {
         home.display()
     )]
     LeaseBusy { home: PathBuf },
+}
+
+impl LockError {
+    /// Whether the lock file could not be opened because its directory cannot be written to.
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            LockError::Open { source, .. } if matches!(
+                source.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            )
+        )
+    }
 }
 
 /// An exclusive hold on `$MIDENUP_HOME`, released when dropped or when the process exits.
@@ -108,33 +123,49 @@ fn open(path: &Path) -> Result<std::fs::File, LockError> {
         .map_err(|source| LockError::Open { path: path.to_path_buf(), source })
 }
 
-/// Takes the format lease shared, as every command does for as long as it runs.
-pub fn shared_lease(home: &Path) -> Result<FormatLease, LockError> {
-    lease(home, false)
+/// Opens the lease file for a shared lease: read-only when it exists, since a shared `flock` needs
+/// no write access, so a command that only reads works in a home it cannot write to.
+fn open_for_shared(path: &Path) -> Result<std::fs::File, LockError> {
+    match std::fs::File::open(path) {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => open(path),
+        Err(source) => Err(LockError::Open { path: path.to_path_buf(), source }),
+    }
 }
 
-/// Takes the format lease exclusively, as a home conversion does. The caller must hold no lease.
-pub fn exclusive_lease(home: &Path) -> Result<FormatLease, LockError> {
-    lease(home, true)
+/// Tries once to take the format lease shared, as every command does for as long as it runs. None
+/// while a conversion holds it exclusively.
+pub fn try_shared_lease(home: &Path) -> Result<Option<FormatLease>, LockError> {
+    let file = open_for_shared(&lease_path(home))?;
+    Ok(FileExt::try_lock_shared(&file).is_ok().then_some(FormatLease { file }))
 }
 
-fn lease(home: &Path, exclusive: bool) -> Result<FormatLease, LockError> {
+/// Tries once to take the format lease exclusively, as a home conversion does. None while anyone
+/// else holds it. The caller must hold no lease.
+pub fn try_exclusive_lease(home: &Path) -> Result<Option<FormatLease>, LockError> {
     let file = open(&lease_path(home))?;
+    Ok(FileExt::try_lock(&file).is_ok().then_some(FormatLease { file }))
+}
+
+/// Repeats `attempt` until it yields a value, telling the user after a moment why nothing is
+/// happening and refusing with [`LockError::LeaseBusy`] after a bounded wait.
+///
+/// `attempt` decides what it is waiting for, so a wait for a lease can end as soon as what the
+/// lease was wanted for is no longer needed, rather than when the lease is free.
+pub fn wait_for_lease<T, E: From<LockError>>(
+    home: &Path,
+    mut attempt: impl FnMut() -> Result<Option<T>, E>,
+) -> Result<T, E> {
     let start = Instant::now();
     let mut notified = false;
 
     loop {
-        let taken = if exclusive {
-            FileExt::try_lock(&file)
-        } else {
-            FileExt::try_lock_shared(&file)
-        };
-        if taken.is_ok() {
-            return Ok(FormatLease { file });
+        if let Some(taken) = attempt()? {
+            return Ok(taken);
         }
 
         if start.elapsed() >= LEASE_TIMEOUT {
-            return Err(LockError::LeaseBusy { home: home.to_path_buf() });
+            return Err(LockError::LeaseBusy { home: home.to_path_buf() }.into());
         }
 
         if !notified && start.elapsed() >= NOTIFY_AFTER {
@@ -228,22 +259,62 @@ mod tests {
         let temp = tempdir::TempDir::new("lease").unwrap();
         let home = temp.path();
 
-        let first = shared_lease(home).expect("should acquire");
-        let second = shared_lease(home).expect("shared leases must not block each other");
-
-        let other = std::fs::File::open(lease_path(home)).unwrap();
-        assert!(FileExt::try_lock(&other).is_err(), "a shared holder must exclude a converter");
+        let first = try_shared_lease(home).unwrap().expect("should acquire");
+        let second = try_shared_lease(home)
+            .unwrap()
+            .expect("shared leases must not block each other");
+        assert!(
+            try_exclusive_lease(home).unwrap().is_none(),
+            "a shared holder must exclude a converter"
+        );
 
         drop((first, second));
-        assert!(FileExt::try_lock(&other).is_ok(), "dropping the leases must release them");
+        assert!(
+            try_exclusive_lease(home).unwrap().is_some(),
+            "dropping the leases must release them"
+        );
+    }
+
+    #[test]
+    fn an_exclusive_lease_excludes_a_shared_one() {
+        let temp = tempdir::TempDir::new("lease-exclusive").unwrap();
+        let _held = try_exclusive_lease(temp.path()).unwrap().unwrap();
+        assert!(try_shared_lease(temp.path()).unwrap().is_none());
     }
 
     #[test]
     fn a_busy_lease_is_refused_after_a_bounded_wait() {
         let temp = tempdir::TempDir::new("lease-busy").unwrap();
-        let _held = shared_lease(temp.path()).unwrap();
-        let err = exclusive_lease(temp.path()).expect_err("must refuse while a holder is active");
+        let _held = try_shared_lease(temp.path()).unwrap().unwrap();
+        let err = wait_for_lease(temp.path(), || try_exclusive_lease(temp.path()))
+            .expect_err("must refuse while a holder is active");
         assert!(matches!(err, LockError::LeaseBusy { .. }), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_lease_needs_no_write_access_once_the_lease_file_exists() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir::TempDir::new("lease-read-only").unwrap();
+        let home = temp.path().join("home");
+        drop(try_exclusive_lease(&home).unwrap().unwrap());
+        std::fs::set_permissions(lease_path(&home), std::fs::Permissions::from_mode(0o444))
+            .unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let shared = try_shared_lease(&home);
+        let exclusive = try_exclusive_lease(&home);
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            shared.unwrap().is_some(),
+            "a read-only lease file must still take a shared lease"
+        );
+        // Root ignores file modes, so only an unprivileged run can see the refusal.
+        if let Err(err) = exclusive {
+            assert!(err.is_read_only(), "{err}");
+        }
     }
 
     /// Acquiring after a previous holder has gone must work, and must not be confused by the pid
