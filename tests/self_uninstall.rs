@@ -268,3 +268,34 @@ fn integration_self_uninstall_removes_nothing_when_the_home_cannot_be_moved_asid
     assert!(stderr(&output).contains("nothing was removed"), "{}", stderr(&output));
     assert!(snapshot_tree(env.tmp_dir.path()) == before, "nothing may be removed");
 }
+
+/// The executable goes last, so a failure before it is gone can be finished by running uninstall
+/// again.
+#[test]
+fn integration_self_uninstall_can_be_run_again_after_a_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = environment_setup("self_uninstall_retry");
+    let installed = install(&env);
+    // Only the executable is left in its directory, which is then made read-only: everything else
+    // goes, and removing the executable fails.
+    std::fs::remove_file(&installed.sibling_link).unwrap();
+    let bin = installed.executable.parent().unwrap();
+    std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let output = uninstall(&env, &installed.executable, &["--force"], b"");
+    std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(!output.status.success(), "removing the executable must fail");
+    assert!(stderr(&output).contains("again"), "{}", stderr(&output));
+    assert!(!exists(&env.midenup_home), "the home goes before the executable");
+    assert!(!exists(&installed.cargo_link));
+    assert!(exists(&installed.executable), "the executable is left to run again");
+
+    let output = uninstall(&env, &installed.executable, &["--force"], b"");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!exists(&installed.executable));
+    assert!(!exists(&env.midenup_home), "running again must not recreate the home");
+    assert!(exists(&installed.cargo_file), "only midenup's entries are removed");
+    assert_no_leftovers(&env.midenup_home);
+}

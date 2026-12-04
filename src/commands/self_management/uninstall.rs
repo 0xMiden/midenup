@@ -5,8 +5,10 @@
 //! lease, which every other `midenup` and `miden` process holds shared while it runs, so uninstall
 //! refuses while anything is using the home instead of deleting files out from under it.
 //!
-//! Removal is not a transaction. External entries go first, while the home is still in place; the
-//! home is then renamed into a reserved sibling directory and deleted there. After that rename,
+//! Removal is not a transaction, so its order makes every failure retryable: the running executable
+//! goes last, and until it does, `midenup self uninstall` can be run again to remove what is left.
+//! The `miden` links go first, so no new `miden` process starts and recreates the home meanwhile.
+//! The home is then renamed into a reserved sibling directory and deleted there. After that rename,
 //! nothing touches the home's path again, so a home a new process creates there meanwhile is never
 //! removed. A failure reports what is left and where.
 
@@ -60,14 +62,15 @@ pub fn uninstall(config: &config::Config, force: bool) -> anyhow::Result<()> {
     for link in &removal.links {
         remove_file(link)?;
     }
-    if let Some(executable) = &removal.executable {
-        remove_file(executable)?;
+    if let (Some(home), Some(reserved)) = (&removal.home, reserved) {
+        reserved.remove_home(home)?;
     }
     if let Some(link) = &removal.home_link {
         remove_file(link)?;
     }
-    if let (Some(home), Some(reserved)) = (&removal.home, reserved) {
-        reserved.remove_home(home)?;
+    // Last: until it is gone, a failure can be retried by running it again.
+    if let Some(executable) = &removal.executable {
+        remove_file(executable)?;
     }
 
     crate::info!("midenup has been uninstalled");
@@ -249,7 +252,7 @@ fn confirm(removal: &Removal) -> anyhow::Result<bool> {
 fn remove_file(path: &Path) -> anyhow::Result<()> {
     std::fs::remove_file(path).with_context(|| {
         format!(
-            "failed to remove '{}'; uninstall stopped before removing the home",
+            "failed to remove '{}'; run `midenup self uninstall` again to remove what is left",
             path.display()
         )
     })?;
@@ -295,12 +298,17 @@ impl Reservation {
     fn remove_home(self, home: &Path) -> anyhow::Result<()> {
         let name = home.file_name().expect("checked when reserved");
         std::fs::rename(home, self.dir.join(name)).with_context(|| {
-            format!("failed to move '{}' aside for removal; it was left in place", home.display())
+            format!(
+                "failed to move '{}' aside for removal; it was left in place. Run `midenup self \
+                 uninstall` again once that is fixed",
+                home.display()
+            )
         })?;
 
         std::fs::remove_dir_all(&self.dir).with_context(|| {
             format!(
-                "removed midenup from '{}', but could not delete all of it; remove '{}' manually",
+                "moved '{}' aside, but could not delete all of it; remove '{}' manually, then run \
+                 `midenup self uninstall` again to remove what is left",
                 home.display(),
                 self.dir.display()
             )
