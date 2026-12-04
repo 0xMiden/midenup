@@ -1,11 +1,11 @@
 {
   "manifest_version": "3.0.0",
   "min_client_version": "1.3.0",
-  "date": 1796395592,
+  "date": 1796415040,
   "networks": {
     "devnet": "0.18.0",
     "mainnet": "0.18.0",
-    "testnet": "0.18.0"
+    "testnet": "0.19.0"
   },
   "channels": [
     {
