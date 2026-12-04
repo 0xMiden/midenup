@@ -153,7 +153,13 @@ fn integration_self_uninstall_refuses_a_home_holding_more_than_midenup_data() {
     let installed = install(&env);
     let before = snapshot_tree(env.tmp_dir.path());
 
-    let refusals: [Refusal; 2] = [
+    let refusals: [Refusal; 3] = [
+        (
+            "does not look like a midenup home",
+            Box::new(|command| {
+                command.env("MIDENUP_HOME", env.cargo_home.join("bin"));
+            }),
+        ),
         (
             "contains your home directory",
             Box::new(|command| {

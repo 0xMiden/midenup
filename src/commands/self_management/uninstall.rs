@@ -94,6 +94,7 @@ fn resolve(config: &config::Config, executable: &Path) -> anyhow::Result<Removal
         let user_home = dirs::home_dir().map(|dir| resolve_lenient(&dir));
         let cargo_home = resolve_lenient(&config.cargo_home);
         check_removable(home, user_home.as_deref(), &cargo_home)?;
+        check_is_midenup_home(home)?;
     }
 
     let inside_home = |path: &Path| home.as_ref().is_some_and(|home| path.starts_with(home));
@@ -148,6 +149,40 @@ fn check_removable(home: &Path, user_home: Option<&Path>, cargo_home: &Path) -> 
             "refusing to uninstall: the midenup home '{}' contains CARGO_HOME '{}'",
             home.display(),
             cargo_home.display()
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a home that does not look like midenup's: one that is not empty and holds none of the
+/// entries a home midenup has used always has. Self commands never check the home format, so this
+/// is what keeps a mistyped `MIDENUP_HOME` from deleting a directory midenup does not own. Applies
+/// even with `--force`.
+fn check_is_midenup_home(home: &Path) -> anyhow::Result<()> {
+    let markers = [
+        crate::paths::home_format_path(home),
+        crate::paths::state_path(home),
+        lock::lease_path(home),
+        crate::paths::toolchains_dir(home),
+    ];
+    if markers.iter().any(|marker| marker.symlink_metadata().is_ok()) {
+        return Ok(());
+    }
+    let empty = std::fs::read_dir(home)
+        .with_context(|| format!("failed to read the midenup home '{}'", home.display()))?
+        .next()
+        .is_none();
+    if !empty {
+        bail!(
+            "refusing to uninstall: '{}' does not look like a midenup home, since it has none of \
+             {}. If it is one, remove it manually",
+            home.display(),
+            markers
+                .iter()
+                .filter_map(|marker| marker.file_name())
+                .map(|name| format!("'{}'", name.to_string_lossy()))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     Ok(())
@@ -311,6 +346,23 @@ mod tests {
             "/home/user/.cargo/midenup",
         ] {
             check_removable(Path::new(home), Some(user), cargo).expect(home);
+        }
+    }
+
+    #[test]
+    fn only_an_empty_home_or_one_with_a_midenup_entry_is_removable() {
+        let temp = tempdir::TempDir::new("midenup-home").unwrap();
+        let home = temp.path();
+        check_is_midenup_home(home).expect("an empty home is removable");
+
+        std::fs::write(home.join("cargo"), "not midenup's").unwrap();
+        let err = check_is_midenup_home(home).expect_err("a directory midenup does not own");
+        assert!(err.to_string().contains("does not look like a midenup home"), "{err}");
+
+        for marker in ["home-format.json", "state.json", ".format-lease", "toolchains"] {
+            std::fs::write(home.join(marker), "").unwrap();
+            check_is_midenup_home(home).expect(marker);
+            std::fs::remove_file(home.join(marker)).unwrap();
         }
     }
 

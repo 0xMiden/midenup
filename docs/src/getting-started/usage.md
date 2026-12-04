@@ -320,8 +320,10 @@ This removes the `midenup` executable you ran, the `miden` link that points to i
 database. It lists what it will remove and asks once for confirmation; pass `--force` to skip the
 question. Cargo, its other binaries, and your shell profile are not touched.
 
-Uninstall refuses while another `midenup` or `miden` process is using the home, and refuses a
-`MIDENUP_HOME` that is or contains your home directory or `CARGO_HOME`, even with `--force`.
+Uninstall refuses while another `midenup` or `miden` process is using the home. Even with
+`--force`, it refuses a `MIDENUP_HOME` that is or contains your home directory or `CARGO_HOME`, and
+one that does not look like a midenup home: a directory that is not empty and has none of
+`home-format.json`, `state.json`, `.format-lease` or `toolchains`.
 
 ## Upgrading from an older midenup
 
