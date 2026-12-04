@@ -48,9 +48,11 @@ pub fn uninstall(config: &config::Config, force: bool) -> anyhow::Result<()> {
     // Held until the home is gone. Its file moves with the home, which is fine: what matters is
     // that no other process can hold it while this one removes the home.
     let _lease = match &removal.home {
-        Some(home) => Some(lock::exclusive_lease(home).with_context(|| {
-            format!("refusing to uninstall while '{}' is in use", home.display())
-        })?),
+        Some(home) => {
+            Some(lock::wait_for_lease(home, || lock::try_exclusive_lease(home)).with_context(
+                || format!("refusing to uninstall while '{}' is in use", home.display()),
+            )?)
+        },
         None => None,
     };
 

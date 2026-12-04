@@ -227,7 +227,7 @@ fn integration_self_uninstall_without_a_home_removes_the_rest_and_creates_nothin
 fn integration_self_uninstall_refuses_while_the_home_is_in_use() {
     let env = environment_setup("self_uninstall_in_use");
     let installed = install(&env);
-    let _running = midenup::lock::shared_lease(&env.midenup_home).unwrap();
+    let _running = midenup::lock::try_shared_lease(&env.midenup_home).unwrap().unwrap();
     let before = snapshot_tree(env.tmp_dir.path());
 
     let output = uninstall(&env, &installed.executable, &["--force"], b"");
