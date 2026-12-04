@@ -291,6 +291,40 @@ Uninstalling a toolchain, with or without `--purge`, leaves its build cache for 
 Shared caches remain while another installation uses their source. Garbage collection preserves
 installed toolchains, in-flight operations, source trees, and runtime data.
 
+## Updating midenup
+
+To update midenup itself to the latest release:
+
+```shell title=">_ Terminal"
+midenup self update
+```
+
+This downloads the release built for your platform, checks it against the release's `SHA256SUMS`,
+and replaces the `midenup` executable you ran, wherever it is installed. If you are already on the
+latest release, nothing changes. Your toolchains are not touched; if the new release changes the
+home format, it converts the home the next time you run it.
+
+Prebuilt releases are published for macOS on Apple Silicon and Linux on x86_64. On other platforms,
+update by building from source with `cargo install midenup --locked --force`.
+
+## Uninstalling midenup
+
+To remove midenup completely:
+
+```shell title=">_ Terminal"
+midenup self uninstall
+```
+
+This removes the `midenup` executable you ran, the `miden` link that points to it, and the whole
+`MIDENUP_HOME`: every installed toolchain, its configuration, caches and data, such as the client's
+database. It lists what it will remove and asks once for confirmation; pass `--force` to skip the
+question. Any answer other than `y` or `yes` cancels and exits with an error. Cargo, its other binaries, and your shell profile are not touched.
+
+Uninstall refuses while another `midenup` or `miden` process is using the home. Even with
+`--force`, it refuses a `MIDENUP_HOME` that is or contains your home directory or `CARGO_HOME`, and
+one that does not look like a midenup home: a directory that is not empty and has none of
+`home-format.json`, `state.json`, `.format-lease` or `toolchains`.
+
 ## Upgrading from an older midenup
 
 Local state version 2 records named installation identities. Version 1 state remains readable as
@@ -298,18 +332,16 @@ canonical installations, and the next state write uses version 2. Older binaries
 Legacy patches recorded on canonical installations remain readable; an ordinary canonical install
 or update restores the upstream components.
 
-For installations predating `state.json`, the first run converts the older record in
-`$MIDENUP_HOME` into the current format. It carries over which channels you had installed and which components you had
-in each — everything else is re-derived from the published manifest, which is authoritative for it.
-Your toolchains are reinstalled the next time you use them, so that `midenup` knows exactly which
-files it owns. `var/` is untouched throughout.
+The first run converts a home written by a release that predates the home format in place. After
+that, use only this midenup or a newer one on it: those releases do not check the home format and
+can still change the home.
 
-`midenup show list` marks a toolchain in that state as needing reinstallation until it happens.
-
-:::warning
-The conversion is one-way. Afterwards an older `midenup` will not see your installation and will
-report it as absent. If you need to go back, reinstall your toolchains with the older version.
-:::
+A home written before midenup v1.0.0 (one without `state.json`) is not converted. midenup refuses
+it without changing anything. To keep its installations, run any command once with midenup v1.3.0,
+which converts a `manifest.json` of version 1.0.1 or later, then upgrade again; otherwise reinstall
+into a fresh `MIDENUP_HOME`.
+A toolchain that midenup v1.x carried forward from such a home is reinstalled the next time you use
+it; converting the home removes its old directory.
 
 ## Working offline
 
