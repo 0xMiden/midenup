@@ -94,24 +94,52 @@ pub enum HomeFormatError {
 ///
 /// A home predating the envelope is converted first; the flag says whether that happened, so a
 /// caller holding state read before this call knows to reload it.
-pub fn enter(home: &Path) -> Result<(lock::FormatLease, bool), HomeFormatError> {
+///
+/// The lease is none only in a home this user cannot write to, whose lease file does not exist yet
+/// and whose format is already current: nothing there can be converted by this user, and nothing
+/// else is in its way.
+pub fn enter(home: &Path) -> Result<(Option<lock::FormatLease>, bool), HomeFormatError> {
     let mut converted = false;
-    loop {
-        // Refuse before the lease file is created, so a refused home is left as it was. The
-        // converter checks again under its locks.
-        if read(home)?.is_none() && !is_empty(home)? {
-            preflight(home)?;
+    // Waits until the home is in the current format, converting it when no one else is in the way.
+    // A command that finds another converting waits for that conversion, not for the exclusive
+    // lease: once it is done, the converter and everyone after it hold the lease shared for as
+    // long as they run.
+    let lease = lock::wait_for_lease(home, || -> Result<_, HomeFormatError> {
+        loop {
+            // Refuse before the lease file is created, so a refused home is left as it was. The
+            // converter checks again under its locks.
+            if read(home)?.is_none() && !is_empty(home)? {
+                preflight(home)?;
+            }
+            let lease = match lock::try_shared_lease(home) {
+                Ok(Some(lease)) => lease,
+                // A conversion is running.
+                Ok(None) => return Ok(None),
+                Err(err) if err.is_read_only() && is_current(home)? => return Ok(Some(None)),
+                Err(err) => return Err(err.into()),
+            };
+            if is_current(home)? {
+                return Ok(Some(Some(lease)));
+            }
+            drop(lease);
+            let Some(exclusive) = lock::try_exclusive_lease(home)? else {
+                // Someone else is checking or converting it.
+                return Ok(None);
+            };
+            convert(home, exclusive)?;
+            converted = true;
         }
-        let lease = lock::shared_lease(home)?;
-        match read(home)? {
-            Some(Envelope { conversion: None, .. }) => return Ok((lease, converted)),
-            // Initialized by its first writer: see `initialize_if_empty`.
-            None if is_empty(home)? => return Ok((lease, converted)),
-            _ => {},
-        }
-        drop(lease);
-        convert(home)?;
-        converted = true;
+    })?;
+    Ok((lease, converted))
+}
+
+/// Whether the home needs nothing done before it is used: its envelope is current with no
+/// conversion pending, or it has none and is empty, to be initialized by its first writer (see
+/// [`initialize_if_empty`]).
+fn is_current(home: &Path) -> Result<bool, HomeFormatError> {
+    match read(home)? {
+        Some(Envelope { conversion, .. }) => Ok(conversion.is_none()),
+        None => is_empty(home),
     }
 }
 
@@ -199,9 +227,9 @@ fn visible_entries(dir: &Path) -> Result<Vec<String>, HomeFormatError> {
     Ok(names)
 }
 
-/// Converts the home under the exclusive lease and `HomeLock`, or resumes a committed conversion.
-fn convert(home: &Path) -> Result<(), HomeFormatError> {
-    let _lease = lock::exclusive_lease(home)?;
+/// Converts the home under the exclusive lease, which the caller hands over, and `HomeLock`, or
+/// resumes a committed conversion.
+fn convert(home: &Path, _lease: lock::FormatLease) -> Result<(), HomeFormatError> {
     let _lock = lock::acquire(home)?;
 
     let conversion = match read(home)? {
@@ -515,5 +543,88 @@ mod tests {
         assert_eq!(read(&home).unwrap(), Some(Envelope { format: 1, conversion: None }));
         let state = std::fs::read_to_string(paths::state_path(&home)).unwrap();
         assert!(state.contains("2.0.0"), "{state}");
+    }
+
+    fn released_v1_home() -> (tempdir::TempDir, PathBuf) {
+        let (temp, home) = home();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(paths::state_path(&home), r#"{"state_version":"1.0.0","installations":[]}"#)
+            .unwrap();
+        (temp, home)
+    }
+
+    /// A command that finds another converting waits for the conversion, not for the exclusive
+    /// lease, which the converter never frees: it runs on holding the lease shared.
+    #[test]
+    fn a_command_waiting_on_a_conversion_enters_once_it_is_done() {
+        let (_temp, home) = released_v1_home();
+        // The other command, between finding the home unconverted and converting it, and then
+        // running on after it: it holds the lease shared throughout, so the waiter can never take
+        // it exclusively.
+        let _other = lock::try_shared_lease(&home).unwrap().unwrap();
+
+        let waiter = std::thread::spawn({
+            let home = home.clone();
+            move || enter(&home).map(|(lease, converted)| (lease.is_some(), converted))
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        write(&home, &Envelope { format: HOME_FORMAT, conversion: None }).unwrap();
+
+        let (leased, converted) = waiter.join().unwrap().expect("the conversion is done");
+        assert!(leased);
+        assert!(!converted, "it was converted by the other command");
+    }
+
+    /// Makes `home` read-only for the guard's life. None when the process can write to it anyway,
+    /// as root can, so the case cannot be observed.
+    #[cfg(unix)]
+    fn read_only(home: &Path) -> Option<impl Drop + use<>> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let restore = Restore(home.to_path_buf());
+        std::fs::File::create(home.join("probe")).is_err().then_some(restore)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_home_in_the_current_format_is_entered() {
+        let (_temp, home) = released_v1_home();
+        drop(enter(&home).unwrap());
+        let Some(_guard) = read_only(&home) else { return };
+
+        let (lease, converted) = enter(&home).expect("its existing lease file is opened read-only");
+        assert!(lease.is_some() && !converted);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_home_without_a_lease_file_is_entered_without_one_if_current() {
+        let (_temp, home) = home();
+        std::fs::create_dir_all(&home).unwrap();
+        write(&home, &Envelope { format: HOME_FORMAT, conversion: None }).unwrap();
+        let Some(_guard) = read_only(&home) else { return };
+
+        let (lease, converted) = enter(&home).expect("nothing in it needs converting");
+        assert!(lease.is_none() && !converted);
+        assert!(!lock::lease_path(&home).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_home_that_needs_converting_is_refused_unchanged() {
+        let (_temp, home) = released_v1_home();
+        let Some(_guard) = read_only(&home) else { return };
+
+        let err = enter(&home).expect_err("converting it needs writes");
+        assert!(matches!(err, HomeFormatError::Lock(ref err) if err.is_read_only()), "{err}");
+        assert_eq!(read(&home).unwrap(), None);
     }
 }
