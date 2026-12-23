@@ -6,19 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.4.0]
+
+### Added
+
+- `midenup self update` updates `midenup` to the latest release. It downloads the pre-built
+  executable for your platform, checks it against the release's `SHA256SUMS` and replaces the
+  executable you ran, leaving installed toolchains untouched. Platforms without a pre-built
+  executable are pointed to `cargo install midenup --locked --force`.
+- `midenup self uninstall` removes the `midenup` executable, the `miden` link that points to it and
+  the whole `MIDENUP_HOME`, after listing them and asking for confirmation; `--force` skips the
+  question. It refuses while another `midenup` or `miden` process is using the home.
+- `MIDENUP_HOME` now records its format in `home-format.json`. A home written in a format this
+  `midenup` does not support is refused without being changed.
+
 ### Changed
 
-- The README and docs no longer present the compiler (`midenc`, `cargo-miden`) as part of the
-  toolchain. The tutorial now writes a Miden Assembly program and assembles, runs, proves and
-  verifies it with `miden vm`.
-- The 0.18.0 toolchain's `miden remote-prover` now runs as a Docker container from the 0.18.1
-  local network, like `miden node`, instead of being compiled from source. It accepts the `up`,
-  `down` and `logs` subcommands and serves the prover at `http://prover.localhost`.
+- The README and documentation no longer present the compiler as part of the toolchain; the tutorial
+  now assembles, runs, proves and verifies a Miden Assembly program with `miden vm`.
 
-### Removed
+### Fixed
 
-- Removed the `validator` component from the 0.18.0 toolchain. `miden node up` already starts the
-  local network's validators.
+- Corrected the README's installer commands, which were missing a closing quote.
+
+### Migration and breaking changes
+
+- A home written by an earlier `midenup` v1.x is converted in place on first run. Older `midenup`
+  binaries do not check the home format; keep using this version or newer with a converted home
+  directory.
+- Homes written before `midenup` v1.0.0 are no longer converted, and are refused without being
+  changed. To keep their installations, run any command once with `midenup` v1.3.0
+  (`cargo install --locked --force midenup --version 1.3.0`), then upgrade again; otherwise start
+  over with a separate `MIDENUP_HOME`.
+- Rust API users must stop using the removed `migrate_v1` and `migrate_networks` modules; home
+  conversion now lives in `home_format`. `FaultPoint::PreMigrationCommit` is replaced by
+  `FaultPoint::PostFormatCommit`. Update exhaustive matches on `ExecError` for `EmptyMember`.
 
 ## [1.3.0]
 
@@ -313,6 +335,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   construction and matches to use `Current { flags }` and `List { flags }`. Reporting is now
   configured through `report::set`.
 
+[1.4.0]: https://github.com/0xMiden/midenup/releases/tag/v1.4.0
 [1.3.0]: https://github.com/0xMiden/midenup/releases/tag/v1.3.0
 [1.2.1]: https://github.com/0xMiden/midenup/releases/tag/v1.2.1
 [1.2.0]: https://github.com/0xMiden/midenup/releases/tag/v1.2.0
